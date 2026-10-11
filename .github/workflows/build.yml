@@ -121,6 +121,21 @@ on:
         required: false
         type: boolean
         default: true
+      # ==================== 8 Gen 3 Gunyah VMID 修复 ====================
+      # 仅 SM8650 (骁龙 8 Gen 3) + android14/6.1 需要；开启后在内核编译前应用
+      # patches/0001-gunyah-fix-scm-vmid-gki-compat.patch
+      use_gunyah:
+        description: "应用 8 Gen 3 (SM8650) Gunyah VMID 修复"
+        required: false
+        type: boolean
+        default: false
+      # GKI gki_defconfig 默认 "# CONFIG_GUNYAH_QCOM_PLATFORM is not set"，
+      # 不打开时 gunyah_qcom.c 根本不参与编译，补丁只会停在源码里。
+      gunyah_builtin_qcom_platform:
+        description: "同时启用 CONFIG_GUNYAH_QCOM_PLATFORM=y（让 Gunyah 补丁真正编进 Image）"
+        required: false
+        type: boolean
+        default: false
       supp_op:
         required: false
         type: boolean
@@ -4236,7 +4251,7 @@ jobs:
       - name: 配置 KPM 超级密码
         if: inputs.use_kpm && inputs.kpm_password != '' && (inputs.ksu_variant == 'SukiSU' || inputs.ksu_variant == 'BakaSU')
         run: |
-          echo "KPM 超级密码将在 Image KPM patch 阶段写入。"
+          echo "KPM 超级密码将在 Image KPM patch 阶段通过 kptools --reset-skey 写入。"
           echo "CONFIG_KPM_SUPER_KEY 不是当前 KSU Kconfig 符号，不能写入 defconfig fragment。"
 
       - name: 添加 SUSFS 配置
@@ -6646,6 +6661,170 @@ jobs:
 
           echo "ABK Control 管理器桥接校验通过。"
 
+      - name: 应用 Gunyah 8 Gen 3 修复补丁（VMID + kvcalloc）
+        if: inputs.use_gunyah
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+
+          ensure_defconfig_value() {
+            local cfg="$1"
+            local value="$2"
+            local line="${cfg}=${value}"
+
+            if grep -qxF "$line" "$DEFCONFIG"; then
+              return 0
+            fi
+
+            if grep -Eq "^${cfg}=|^# ${cfg} is not set$" "$DEFCONFIG"; then
+              sed -i -E "s|^${cfg}=.*|${line}|; s|^# ${cfg} is not set$|${line}|" "$DEFCONFIG"
+            else
+              echo "$line" >> "$DEFCONFIG"
+            fi
+          }
+
+          # 幂等应用单个补丁；target 文件不存在则只警告（不同内核版本文件布局可能不同）
+          apply_gunyah_patch() {
+            local patch_file="$1"
+            local target_file="$2"
+            local already_marker="$3"
+            local label="$4"
+
+            if [ ! -f "$target_file" ]; then
+              echo "::warning::未找到 $target_file（$label），跳过"
+              return 0
+            fi
+
+            if grep -qF "$already_marker" "$target_file"; then
+              echo "$label 已应用，跳过"
+              return 0
+            fi
+
+            if [ ! -f "$patch_file" ]; then
+              echo "::error::未找到补丁: $patch_file"
+              return 1
+            fi
+
+            if git apply --check "$patch_file" 2>/dev/null; then
+              git apply "$patch_file"
+              echo "$label 应用成功"
+              return 0
+            fi
+
+            echo "::error::$label 无法应用，请检查内核源码版本是否匹配"
+            git apply --verbose "$patch_file" 2>&1 | head -30 || true
+            return 1
+          }
+
+          PATCH_DIR="$GITHUB_WORKSPACE/patches"
+
+          # 0001: gunyah_qcom.c 的 SCM VMID 修复（需要 CONFIG_GUNYAH_QCOM_PLATFORM 才会被编译）
+          apply_gunyah_patch "$PATCH_DIR/0001-gunyah-fix-scm-vmid-gki-compat.patch" \
+            "drivers/virt/gunyah/gunyah_qcom.c" "qcom_scm_map_vmid" "Gunyah SCM VMID 修复" || exit 1
+
+          # 0002: vm_mgr_mm.c 的大内存分配改 kvcalloc（vm_mgr_mm.c 属于 CONFIG_GUNYAH=y，
+          #       GKI 里本来就会编译，不受 CONFIG_GUNYAH_QCOM_PLATFORM 影响）
+          apply_gunyah_patch "$PATCH_DIR/0002-gunyah-vm-mgr-mm-kvcalloc-large-guest.patch" \
+            "drivers/virt/gunyah/vm_mgr_mm.c" "kvcalloc(mapping->npages" "Gunyah 大内存(kvcalloc) 修复" || exit 1
+
+          # 0003: gunyah_qcom.c 的 SCM 分享/回收进度与失败日志（模块模式下随
+          #       gunyah_qcom.ko 生效，可热加载验证，不必刷内核）
+          apply_gunyah_patch "$PATCH_DIR/0003-gunyah-scm-share-progress-logging.patch" \
+            "drivers/virt/gunyah/gunyah_qcom.c" "gh_qcom: scm assign" "Gunyah SCM 分享进度日志" || exit 1
+
+          # 0004: 修 RM parcel 在 mem_append 失败后被永久泄漏（handle 被丢弃、
+          #       后续 share 全被 RM 以 -EINVAL 拒绝，直到重启）
+          apply_gunyah_patch "$PATCH_DIR/0004-gunyah-rm-mem-share-error-handling.patch" \
+            "drivers/virt/gunyah/rsc_mgr_rpc.c" "gunyah: mem_append failed" "Gunyah RM share 失败清理修复" || exit 1
+
+          # 0005: SCM 条目数上限保护（把"整机挂死"降级为"VM 启动失败 + 明确日志"）
+          #       + SCM 循环内 cond_resched（模块模式随机加载，无需刷内核）
+          apply_gunyah_patch "$PATCH_DIR/0005-gunyah-cap-scm-entry-count.patch" \
+            "drivers/virt/gunyah/gunyah_qcom.c" "gh_qcom_max_mem_entries" "Gunyah SCM 条数保护阀" || exit 1
+
+          # 0006: 大 entry 分块做 SCM 调用（guest 内存完全连续时，单次 6GB 调用会被拒 -22）
+          apply_gunyah_patch "$PATCH_DIR/0006-gunyah-chunk-scm-assign.patch" \
+            "drivers/virt/gunyah/gunyah_qcom.c" "qcom_scm_assign_mem_chunked" "Gunyah SCM 分块调用" || exit 1
+
+          # 0001 只改 gunyah_qcom.c。GKI gki_defconfig 默认关掉
+          # CONFIG_GUNYAH_QCOM_PLATFORM，那样补丁不会进入 Image；本步骤默认走
+          # 【模块模式】：写入 CONFIG_GUNYAH_QCOM_PLATFORM=m，把修复编译进
+          # gunyah_qcom.ko（=m 时 select 只会把 QCOM_SCM 定成 m，不内建），
+          # 产物里的 gunyah_qcom_module.zip 由 KernelSU 模块开机替换厂商模块 ——
+          # 不用刷内核、也不动 SCM 的模块化状态。
+          if grep -q '^CONFIG_GUNYAH_QCOM_PLATFORM=' "$DEFCONFIG"; then
+            GUNYAH_QCOM_LINE="$(grep '^CONFIG_GUNYAH_QCOM_PLATFORM=' "$DEFCONFIG")"
+            echo "CONFIG_GUNYAH_QCOM_PLATFORM 已启用：$GUNYAH_QCOM_LINE"
+            case "$GUNYAH_QCOM_LINE" in
+              *=m)
+                echo "模块模式：VMID 修复会编译进 gunyah_qcom.ko（不内建，QCOM_SCM 只会被 select 成 =m），构建结束时会自动收集成产物"
+                echo "::notice::模块模式已启用：下载产物 gunyah_qcom_module.zip，用 SukiSU/KernelSU 管理器【从本地安装】后重启即可生效（无需刷内核）"
+                ;;
+            esac
+          elif [ "${{ inputs.gunyah_builtin_qcom_platform }}" = "true" ]; then
+            ensure_defconfig_value CONFIG_GUNYAH_QCOM_PLATFORM y
+            echo "已写入 CONFIG_GUNYAH_QCOM_PLATFORM=y，VMID 补丁会编译进内核 Image"
+            echo "::warning::注意：该开关会 select QCOM_SCM，把 SCM 从厂商模块变成内建（本设备上实测启动崩溃，不建议使用）"
+          else
+            ensure_defconfig_value CONFIG_GUNYAH_QCOM_PLATFORM m
+            echo "未显式配置，已默认写入 CONFIG_GUNYAH_QCOM_PLATFORM=m（模块模式）"
+            echo "::notice::模块模式已启用：下载产物 gunyah_qcom_module.zip，用 SukiSU/KernelSU 管理器【从本地安装】后重启即可生效（无需刷内核）"
+          fi
+
+          # 模块模式：必须把模块登记进 GKI 模块清单，否则 Kleaf 会报
+          # "The following kernel modules are built but not copied"
+          # （清单来自 common/modules.bzl 的 _ARM64_GKI_MODULES_LIST，
+          #   kernel_aarch64 的 module_implicit_outs 就是它）
+          if grep -q '^CONFIG_GUNYAH_QCOM_PLATFORM=m' "$DEFCONFIG"; then
+            MODULES_BZL="$KERNEL_ROOT/common/modules.bzl"
+            if [ -f "$MODULES_BZL" ]; then
+          python3 - "$MODULES_BZL" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          wanted = [
+              "drivers/firmware/qcom-scm.ko",
+              "drivers/virt/gunyah/gunyah_qcom.ko",
+          ]
+          missing = [m for m in wanted if '"%s"' % m not in text]
+          if not missing:
+              print("modules.bzl: 模块已登记，跳过")
+          else:
+              match = re.search(r"(?m)^_ARM64_GKI_MODULES_LIST\s*=\s*\[", text)
+              if not match:
+                  print("::error::modules.bzl 里找不到 _ARM64_GKI_MODULES_LIST，无法登记模块")
+                  sys.exit(1)
+              block = "".join('\n    "%s",' % m for m in missing)
+              path.write_text(text[:match.end()] + block + text[match.end():])
+              print("modules.bzl: 已登记 " + ", ".join(missing))
+          PY
+            else
+              echo "::warning::未找到 common/modules.bzl，模块不会被 Kleaf 收集"
+            fi
+          fi
+
+          {
+            echo "### Gunyah 8 Gen 3 修复"
+            echo
+            echo "- use_gunyah: \`${{ inputs.use_gunyah }}\`"
+            echo "- gunyah_builtin_qcom_platform: \`${{ inputs.gunyah_builtin_qcom_platform }}\`"
+            echo "- 0001 VMID 补丁: \`patches/0001-gunyah-fix-scm-vmid-gki-compat.patch\`（gunyah_qcom.c）"
+            echo "- 0002 kvcalloc 补丁: \`patches/0002-gunyah-vm-mgr-mm-kvcalloc-large-guest.patch\`（vm_mgr_mm.c，CONFIG_GUNYAH=y 即生效）"
+            echo "- 0003 SCM 进度探针 / 0004 RM 清理修复 / 0005 条数保护 / 0006 SCM 分块"
+            echo "- defconfig: \`$(grep -E '^(CONFIG_GUNYAH_QCOM_PLATFORM=.*|# CONFIG_GUNYAH_QCOM_PLATFORM is not set)$' "$DEFCONFIG" || echo '(未找到该配置项)')\`"
+            if grep -q '^CONFIG_GUNYAH_QCOM_PLATFORM=m' "$DEFCONFIG"; then
+              echo
+              echo "> **模块模式已启用**：下载产物 \`gunyah_qcom_module.zip\` → SukiSU/KernelSU 管理器 → 模块 → 从本地安装 → 重启。"
+              echo "> 无需刷内核；开机后 \`dmesg | grep gunyah_vmid\` 应显示 \`patched gunyah_qcom loaded\`，"
+              echo "> 且 \`/sys/module/gunyah_qcom/parameters/\` 下应出现 \`max_mem_entries\`、\`max_scm_chunk_mb\`。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Gunyah 8 Gen 3 修复步骤完成"
+
       - name: 编译内核
         uses: nick-fields/retry@v4
         with:
@@ -6932,10 +7111,68 @@ jobs:
           cd "$TARGET_PATH"
           chmod 777 patch
           patch_ok=true
-          if ! { if [ -n "$KPM_PASSWORD" ]; then ./patch -s "$KPM_PASSWORD"; else ./patch; fi; }; then
+
+          # 注意：patch_linux 这个 wrapper 的源码里把 superkey 写死成默认值（"123"），
+          # 而且不解析自己的命令行参数，所以 `./patch -s "<密码>"` 传进去的密码会被丢弃。
+          # 因此这里先用 wrapper 完成打补丁，再用官方 kptools --reset-skey 把超级密码
+          # 改成用户指定的值（不改的话内核里永远是默认的 123，等于没有密码）。
+          if ! ./patch; then
             patch_ok=false
           fi
           [ -f oImage ] || patch_ok=false
+
+          if [ "$patch_ok" = true ] && [ -n "$KPM_PASSWORD" ]; then
+            kpm_pw_bytes=$(printf %s "$KPM_PASSWORD" | wc -c)
+            echo "::add-mask::$KPM_PASSWORD"
+            KPT=""
+            if [ "$kpm_pw_bytes" -ge 64 ]; then
+              echo "::error::KPM 超级密码过长（${kpm_pw_bytes} 字节）；KernelPatch 限制必须小于 64 字节"
+              patch_ok=false
+            else
+              # SukiSU_patch 的 kpm/kptools 是 Android 版（aarch64 + /system/bin/linker64），
+              # 在 x86_64 runner 上会 Exec format error；patch_linux 里内嵌了一份同版本的
+              # x86_64 kptools，用脚本按 ELF 头抠出来（详见 .github/scripts/extract-kptools.py）
+              if python3 "$GITHUB_WORKSPACE/.github/scripts/extract-kptools.py" \
+                   "$SUKISU_PATCHES/kpm/patch_linux" "$TARGET_PATH/kptools-x86_64" \
+                 && "$TARGET_PATH/kptools-x86_64" -v > /dev/null 2>&1; then
+                KPT="$TARGET_PATH/kptools-x86_64"
+                echo "已从 patch_linux 提取可用的 x86_64 kptools"
+              fi
+
+              # 兜底：从 KernelPatch 源码编译 kptools（Makefile 需要静态 zlib）
+              if [ -z "$KPT" ]; then
+                echo "::warning::未能提取内嵌 kptools，改为从源码编译 kptools"
+                sudo apt-get install -y zlib1g-dev > /dev/null 2>&1 || true
+                rm -rf "$TARGET_PATH/kp-src"
+                if git clone --depth 1 https://github.com/SukiSU-Ultra/SukiSU_KernelPatch_patch.git \
+                     "$TARGET_PATH/kp-src" > /dev/null 2>&1 \
+                   && make -C "$TARGET_PATH/kp-src/tools" -j"$(nproc)" > /dev/null 2>&1 \
+                   && "$TARGET_PATH/kp-src/tools/kptools" -v > /dev/null 2>&1; then
+                  KPT="$TARGET_PATH/kp-src/tools/kptools"
+                  echo "已从源码编译 kptools"
+                fi
+              fi
+
+              if [ -z "$KPT" ]; then
+                echo "::error::拿不到可在 x86_64 runner 上运行的 kptools，无法写入自定义 KPM 超级密码"
+                echo "::error::可以先把 kpm_password 留空（内核会保留默认的 123），或稍后重试"
+                patch_ok=false
+              elif ! "$KPT" -r -s "$KPM_PASSWORD" -i oImage -o oImage.rekey \
+                   > "$TARGET_PATH/kpm-rekey.log" 2>&1; then
+                # kptools 会打印 "reset superkey: <旧> -> <新>"，重定向到文件避免密码进日志
+                echo "::error::用 kptools 重置 KPM 超级密码失败（日志已按密码掩码后输出）"
+                cat "$TARGET_PATH/kpm-rekey.log" 2>/dev/null || true
+                patch_ok=false
+              elif [ ! -f oImage.rekey ]; then
+                echo "::error::kptools 未生成重置后的镜像 oImage.rekey"
+                patch_ok=false
+              else
+                mv -f oImage.rekey oImage
+                rm -f "$TARGET_PATH/kpm-rekey.log"
+                echo "KPM 超级密码已写入自定义值（wrapper 默认的 123 已被覆盖）"
+              fi
+            fi
+          fi
           if [ "$patch_ok" != true ]; then
             if [ "${{ inputs.source_mode }}" = "custom_git" ]; then
               mv "$image_backup" Image
@@ -7030,6 +7267,93 @@ jobs:
           $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-lz4.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
           cp ./boot-lz4.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}-boot-lz4.img
 
+      - name: 收集 Gunyah 平台模块（模块模式）
+        if: inputs.use_gunyah
+        run: |
+          set -euo pipefail
+
+          SEARCH_DIRS=()
+          for d in "$KERNEL_ROOT/bazel-bin" "$KERNEL_ROOT/out" "$KERNEL_ROOT/dist"; do
+            if [ -e "$d" ]; then
+              SEARCH_DIRS+=("$(readlink -f "$d")")
+            fi
+          done
+          if [ ${#SEARCH_DIRS[@]} -eq 0 ]; then
+            SEARCH_DIRS=("$KERNEL_ROOT")
+          fi
+
+          KO="$(find "${SEARCH_DIRS[@]}" -type f -name 'gunyah_qcom.ko' 2>/dev/null | head -n 1 || true)"
+
+          if [ -z "$KO" ]; then
+            echo "本次构建没有产出 gunyah_qcom.ko（CONFIG_GUNYAH_QCOM_PLATFORM 不是 m）"
+            echo "::notice::如需「模块版」Gunyah VMID 修复：在 custom_kernel_options 填 CONFIG_GUNYAH_QCOM_PLATFORM=m，并让 gunyah_builtin_qcom_platform 留空"
+            exit 0
+          fi
+
+          echo "找到模块: $KO ($(stat -c %s "$KO") 字节)"
+          cp "$KO" "$GITHUB_WORKSPACE/gunyah_qcom.ko"
+          if command -v strings >/dev/null 2>&1; then
+            strings "$GITHUB_WORKSPACE/gunyah_qcom.ko" | grep -E '^(vermagic|depends|name|srcversion)=' || true
+          fi
+
+          MODDIR="$RUNNER_TEMP/gunyah_vmid"
+          rm -rf "$MODDIR"
+          mkdir -p "$MODDIR"
+          cp "$GITHUB_WORKSPACE/gunyah_qcom.ko" "$MODDIR/gunyah_qcom.ko"
+
+          printf '%s\n' \
+            'id=gunyah_vmid' \
+            'name=Gunyah SM8650 VMID Fix' \
+            "version=${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}" \
+            'versionCode=1' \
+            'author=ABK' \
+            'description=开机后用打过 SCM VMID 修复补丁的 gunyah_qcom.ko 替换厂商模块（不刷机、不改分区）' \
+            > "$MODDIR/module.prop"
+
+          printf '%s\n' \
+            '#!/system/bin/sh' \
+            '# 用打过 SCM VMID 修复补丁的 gunyah_qcom.ko 替换厂商模块' \
+            'MODDIR=${0%/*}' \
+            'KO="$MODDIR/gunyah_qcom.ko"' \
+            '[ -f "$KO" ] || exit 0' \
+            '# 等厂商模块（vendor_boot ramdisk）加载完成' \
+            'i=0; while [ $i -lt 60 ]; do [ -d /sys/module/gunyah_qcom ] && break; i=$((i+1)); sleep 1; done' \
+            'rmmod gunyah_qcom 2>/dev/null' \
+            'if insmod "$KO" 2>/dev/null; then' \
+            '  echo "gunyah_vmid: patched gunyah_qcom loaded" > /dev/kmsg 2>/dev/null' \
+            'else' \
+            '  echo "gunyah_vmid: insmod failed" > /dev/kmsg 2>/dev/null' \
+            'fi' \
+            > "$MODDIR/post-fs-data.sh"
+
+          printf '%s\n' \
+            '# Gunyah SM8650 VMID 修复模块' \
+            '' \
+            '作用：开机后用打过补丁的 gunyah_qcom.ko 替换厂商模块（厂商模块 refcnt 为 0，可卸载）。' \
+            '本模块不修改任何分区，卸载后重启即恢复原状。' \
+            '' \
+            '## 手动验证（推荐先做这一步）' \
+            '```sh' \
+            'su -c "rmmod gunyah_qcom; insmod /data/adb/modules/gunyah_vmid/gunyah_qcom.ko"' \
+            'su -c "lsmod | grep gunyah_qcom"' \
+            'su -c "dmesg | tail -30"' \
+            '```' \
+            '' \
+            '## 安装为 KernelSU 模块' \
+            '在 KernelSU/SukiSU 管理器里安装 gunyah_qcom_module.zip，重启即可。' \
+            '' \
+            '## 回退' \
+            '删除 /data/adb/modules/gunyah_vmid 并重启。' \
+            > "$MODDIR/README.md"
+
+          chmod 755 "$MODDIR/post-fs-data.sh" "$MODDIR/gunyah_qcom.ko"
+
+          python3 -c "import sys,zipfile,pathlib;src=pathlib.Path(sys.argv[1]);out=sys.argv[2];z=zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED);[z.write(p,p.name) for p in sorted(src.iterdir()) if p.is_file()];z.close()" \
+            "$MODDIR" "$GITHUB_WORKSPACE/gunyah_qcom_module.zip"
+
+          ls -l "$GITHUB_WORKSPACE/gunyah_qcom.ko" "$GITHUB_WORKSPACE/gunyah_qcom_module.zip"
+          echo "已生成 gunyah_qcom_module.zip（可直接在 KernelSU 管理器里安装）"
+
       - name: 打包签名内核 Bundle
         env:
           ABK_ARTIFACT_SIGNING_KEY_BASE64: ${{ secrets.ABK_ARTIFACT_SIGNING_KEY_BASE64 }}
@@ -7094,6 +7418,8 @@ jobs:
           name: ${{ inputs.ksu_variant }}_kernel-${{ env.CONFIG }}
           path: |
             *.bundle.zip
+            gunyah_qcom.ko
+            gunyah_qcom_module.zip
             ABK_FLASH_DEPENDENCIES.json
             LICENSE
             THIRD_PARTY_NOTICES.md
