@@ -1498,6 +1498,21 @@ jobs:
                 requested_ref="main"
                 requested_head="$(git -C KernelSU rev-parse HEAD)"
               fi
+              # 2026-12-08: SukiSU Nova 的 main/dev/v3.0.0 重写了 hook 架构（kprobe/tracepoint），
+              # 移除了 SUSFS 内联 hook 需要的 ksu_stop_input_hook_runtime / ksu_handle_vfs_fstat 等符号，
+              # 开启 SUSFS 时会在「补齐 SukiSU SUSFS 内联 hook 符号」步骤失败。
+              # 这里在启用 SUSFS 且检测到新树缺符号时，自动把内核侧源码树切回 pre-Nova 提交
+              # cf87e3f4（2026-09-21，SUSFS 兼容，已验证补丁脚本可干净应用）。
+              if [ "${{ inputs.enable_susfs }}" = "true" ] && [ -f "KernelSU/kernel/runtime/ksud_integration.c" ] &&
+                ! grep -qF 'bool ret = schedule_work(&stop_input_hook_work)' "KernelSU/kernel/runtime/ksud_integration.c" &&
+                ! grep -qF 'ksu input inline hook disabled' "KernelSU/kernel/runtime/ksud_integration.c"; then
+                echo "::warning::SukiSU Nova 主分支已移除 SUSFS 内联 hook 符号，自动切换内核侧到 pre-Nova 提交 cf87e3f4（SUSFS 兼容）"
+                git -C KernelSU fetch --depth=1 https://github.com/SukiSU-Nova/SukiSU-Nova.git cf87e3f4ddd3f6e5464d85acf56aaa6950e70841
+                git -C KernelSU checkout -q FETCH_HEAD
+                requested_ref="cf87e3f4 (SUSFS 兼容)"
+                requested_head="$(git -C KernelSU rev-parse HEAD)"
+                echo "SukiSU SUSFS 兼容 HEAD: $requested_head"
+              fi
               resolved_head="$(git -C KernelSU rev-parse HEAD)"
               echo "SukiSU 请求 ref: $requested_ref"
               echo "SukiSU 请求 HEAD: $requested_head"

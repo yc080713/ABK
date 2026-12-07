@@ -321,3 +321,10 @@ ABK 的 `kernel_version` / `os_patch_level` 必须**成对**，且要在 build.y
 - 集成方式不变（setup.sh 软链源码进 `drivers/kernelsu`），但 **setup.sh 现在从团队自建 Gitea 克隆**（`git.zako.shirkneko.top:20004`）—— CI 机器必须能访问该域名；本仓库已把 setup.sh 地址改为新仓库的 raw，并加了“指定 ref 不存在时回退 main”的保护。
 - 管理器包名改为 `com.sukisu.nova`；工作流里 `ksu_variant` 仍叫 `SukiSU`（内部会解析到新的 Nova 仓库）。
 - ⚠️ `main` 分支**不含** SUSFS/KPM：`main` 上 `CONFIG_KPM` 无效，`use_kpm` 请关；SUSFS 补丁对新 Nova 源码树可能打不上，报错就勾 `cancel_susfs`。
+
+> **SUSFS 与 SukiSU Nova（2026-12-08 补）**：Nova 的 `main/dev/v3.0.0` 重写了 hook 架构（kprobe/tracepoint 化），
+> 移除了 SUSFS 内联 hook 所需的 `ksu_stop_input_hook_runtime` / `ksu_handle_vfs_fstat` 等符号，
+> 开启 SUSFS 会在「补齐 SukiSU SUSFS 内联 hook 符号」步骤报 `missing ksu_stop_input_hook_runtime`。
+> 现在 build.yml 在 `use_susfs` 且检测到新树缺符号时，会自动把**内核侧** KernelSU 源码切到 pre-Nova 提交
+> `cf87e3f4ddd3f6e5464d85acf56aaa6950e70841`（2026-09-21，已验证本目录补丁脚本可干净应用）；
+> 不想用 SUSFS 就直接勾 `cancel_susfs`。

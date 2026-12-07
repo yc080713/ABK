@@ -39,7 +39,7 @@ on:
 
       # ==================== KernelSU 配置 ====================
       kernelsu_variant:
-        description: "KernelSU 变体（SukiSU 已改名 SukiSU Nova，选 SukiSU 即用 Nova 新仓库；SUSFS 兼容补丁对新源码树可能不适用，报错就勾 cancel_susfs）"
+        description: "KernelSU 变体（SukiSU 已改名 SukiSU Nova，选 SukiSU 即用 Nova 新仓库；Nova main 已移除 SUSFS 内联 hook，开 SUSFS 时构建会自动切到 pre-Nova 兼容提交）"
         required: true
         type: choice
         options:
@@ -140,7 +140,7 @@ on:
         type: boolean
         default: false
       cancel_susfs:
-        description: "禁用 SUSFS"
+        description: "禁用 SUSFS（Nova main 已移除 SUSFS 内联 hook；勾上=不编 SUSFS，最省事。不勾时会自动切内核侧到 pre-Nova cf87e3f4 兼容提交）"
         required: true
         type: boolean
         default: false

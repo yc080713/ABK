@@ -43,6 +43,33 @@ def find_ksu_dir(root):
     die("SukiSU source directory not found")
 
 
+SUSFS_LEGACY_REF = "cf87e3f4ddd3f6e5464d85acf56aaa6950e70841"
+
+
+def precheck_ksu_tree(ksu_dir):
+    """Fail fast with an actionable message instead of an obscure anchor error."""
+    runtime = ksu_dir / "runtime/ksud_integration.c"
+    sucompat = ksu_dir / "feature/sucompat.c"
+    if not sucompat.exists() or not runtime.exists():
+        die(
+            f"SUSFS 兼容补丁找不到 {sucompat} / {runtime}，当前 KernelSU 源码树布局不受支持。\n"
+            "如果用的是 SukiSU Nova 的 builtin 旧布局分支，请改回 main/dev（或勾选 cancel_susfs）。"
+        )
+    runtime_text = runtime.read_text()
+    susfs_capable = (
+        "bool ret = schedule_work(&stop_input_hook_work)" in runtime_text
+        or "ksu input inline hook disabled" in runtime_text
+    )
+    if not susfs_capable:
+        die(
+            "SukiSU Nova 的 main/dev/v3.0.0 分支重写了 hook 架构（kprobe/tracepoint），"
+            "已移除 SUSFS 内联 hook 所需的 ksu_stop_input_hook_runtime / ksu_handle_vfs_fstat 符号。\n"
+            "→ 想用 SUSFS：kernelsu_variant=SukiSU 且 ksu_branch=Custom、"
+            f"custom_ref={SUSFS_LEGACY_REF}（pre-Nova，SUSFS 兼容）；\n"
+            "→ 或直接勾选 cancel_susfs（禁用 SUSFS）使用最新的 Nova main。"
+        )
+
+
 def patch_sucompat_header(path, changed_files):
     original = path.read_text()
     text = original
@@ -1257,6 +1284,7 @@ def main():
 
     root = Path(sys.argv[1]).resolve()
     ksu_dir = find_ksu_dir(root)
+    precheck_ksu_tree(ksu_dir)
     changed_files = []
 
     patch_sucompat_header(ksu_dir / "feature/sucompat.h", changed_files)
