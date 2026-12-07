@@ -7134,6 +7134,9 @@ jobs:
           KPM_PASSWORD: ${{ inputs.kpm_password }}
         run: |
           set -euo pipefail
+          if [ -n "${KPM_PASSWORD:-}" ]; then
+            echo "::add-mask::$KPM_PASSWORD"
+          fi
           if [ "${{ inputs.source_mode }}" = "custom_git" ] && [ -f "$ABK_CUSTOM_SOURCE_TRANSACTION_DIR/kpm.disabled" ]; then
             echo "KPM was skipped during source integration; no image patch will be applied."
             exit 0
