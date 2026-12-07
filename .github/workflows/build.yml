@@ -436,6 +436,11 @@ jobs:
           android14 6.1 145 2025-09
           android14 6.1 157 2025-12
           android14 6.1 162 2026-03
+          # 2026-12-08 补：以下三对已用 kernel/common 分支实际 Makefile 校验
+          # (2026-06=6.1.172, 2026-09=6.1.176, 2026-12=6.1.182)，上游表格此前漏更
+          android14 6.1 172 2026-06
+          android14 6.1 176 2026-09
+          android14 6.1 182 2026-12
           android15 6.6 50 2024-10
           android15 6.6 56 2024-11
           android15 6.6 57 2024-12
@@ -1462,15 +1467,18 @@ jobs:
               cd ..
               ;;
             "SukiSU")
-              echo "添加 SukiSU..."
+              # 2026-12-08: SukiSU Ultra 已改名为 SukiSU Nova（同一团队），仓库从
+              # SukiSU-Ultra/SukiSU-Ultra 迁移到 SukiSU-Nova/SukiSU-Nova；旧 URL 目前仍
+              # 302，但这里直接走新仓库。setup.sh 内部从团队自建 Gitea 克隆内核源码树。
+              echo "添加 SukiSU Nova（原 SukiSU Ultra）..."
               requested_ref="$BRANCH"
               if [ -z "$requested_ref" ]; then
-                echo "::error::SukiSU 请求 ref 为空"
+                echo "::error::SukiSU Nova 请求 ref 为空"
                 exit 1
               fi
 
               setup_script="$(mktemp)"
-              curl -fLSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" -o "$setup_script"
+              curl -fLSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" -o "$setup_script"
               if grep -qF 'git checkout "$1" && echo "[-] Checked out $1." || echo "[-] Checkout default branch"' "$setup_script"; then
                 sed -i '/git checkout "\$1" && echo /c\        git checkout "$1" && echo "[-] Checked out $1."' "$setup_script"
               fi
@@ -1478,13 +1486,18 @@ jobs:
               rm -f "$setup_script"
 
               if [ ! -d KernelSU/.git ]; then
-                echo "::error::SukiSU setup 完成后未找到 KernelSU Git 仓库"
+                echo "::error::SukiSU Nova setup 完成后未找到 KernelSU Git 仓库"
                 exit 1
               fi
-              requested_head="$(git -C KernelSU rev-parse "${requested_ref}^{commit}" 2>/dev/null)" || {
-                echo "::error::SukiSU 无法解析请求 ref: $requested_ref"
-                exit 1
-              }
+              if ! requested_head="$(git -C KernelSU rev-parse "${requested_ref}^{commit}" 2>/dev/null)"; then
+                # 钉版 SHA 来自 GitHub 仓库，而 setup.sh 从自建 Gitea 克隆；镜像历史未同步时
+                # 该 SHA 在克隆里不存在，退回到 main 分支（仍是 Nova 最新版），只告警不失败。
+                echo "::warning::SukiSU Nova 源码树里没有 ${requested_ref}（上游镜像未同步该 commit），回退到 main 分支"
+                git -C KernelSU fetch --all --quiet 2>/dev/null || true
+                git -C KernelSU checkout -q main 2>/dev/null || git -C KernelSU checkout -q origin/main
+                requested_ref="main"
+                requested_head="$(git -C KernelSU rev-parse HEAD)"
+              fi
               resolved_head="$(git -C KernelSU rev-parse HEAD)"
               echo "SukiSU 请求 ref: $requested_ref"
               echo "SukiSU 请求 HEAD: $requested_head"

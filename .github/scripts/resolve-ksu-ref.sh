@@ -192,6 +192,13 @@ GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 # build-manager/Release run（manager APK 从该 run 取），又其内核源码仍匹配 CI 的补丁布局
 # (见 build.yml)。刷新时用一次全矩阵 dispatch 验证。
 #
+# 2026-12-08: SukiSU Ultra 上游改名 SukiSU Nova，仓库迁到 SukiSU-Nova/SukiSU-Nova
+# （同一团队；旧的 SukiSU-Ultra/SukiSU-Ultra 已不解析，raw 链接仅暂时 302）。
+# 分支：main(=dev 同 SHA，GKI 用这条，kprobes/tracepoint 钩子)、builtin、builtin-new、
+# weblate-sukisu-ultra-manager；没有 stable 分支，所以 Stable 与 Dev 同钉 main HEAD。
+# 注意：Nova 去掉 CONFIG_KSU_MANUAL_HOOK / CONFIG_KSU_TRACEPOINT_HOOK 与 ksu_trace.h，
+# 本仓面向旧 SukiSU 源码布局的 SUSFS/KPM 兼容补丁可能不适用（先关 SUSFS 试）。
+#
 # 2026-10-05: ReSukiSU/ReSukiSU 上游改名 Baka-SU/BakaSU（同一仓库，未 fork），变体名随之
 # 改为 BakaSU；上游没有 dev 分支，故 BAKASU 的 Stable 与 Dev 同钉 main HEAD
 # 9dbce02e511ea6b6305a238b84e456f6a92e1d0b。旧 SHA 94dd3c93 在改名后的仓库里仍可达，必要时
@@ -203,19 +210,19 @@ GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 # (12 处 -Werror + patch reject)，需后续更新补丁"再修"。若全编译失败、需回退到可编译基线，
 # 把下面三行 STABLE 改回 v3.2.5=b0bc817b… 系列，并将 config/config 的 custom 改回 true。
 OFFICIAL_STABLE_REF="08a3b087e49227c8a6731c5f1114998b5e25255b"  # tiann/KernelSU main HEAD (2026-09-30)
-SUKISU_STABLE_REF="cf87e3f4ddd3f6e5464d85acf56aaa6950e70841"    # SukiSU-Ultra main HEAD (2026-09-30)
+SUKISU_STABLE_REF="1439545f12bffe0263690ba862139b70ee5f20cf"    # SukiSU-Nova main HEAD (2026-11-15, v3.0.0)
 BAKASU_STABLE_REF="9dbce02e511ea6b6305a238b84e456f6a92e1d0b"  # Baka-SU/BakaSU main HEAD (2026-10-05)
 
 # Dev = 开发层，同为静态钉版；当前与 Stable 同步钉到最新 commit（"都最新"）。
 # Baka-SU/BakaSU 没有 dev 分支（只有 main 与若干 feature 分支），故 BAKASU_DEV_REF 与
 # BAKASU_STABLE_REF 指向同一个 main HEAD；其他变体若有 dev 分支仍可各自独立钉版。
 OFFICIAL_DEV_REF="08a3b087e49227c8a6731c5f1114998b5e25255b"
-SUKISU_DEV_REF="cf87e3f4ddd3f6e5464d85acf56aaa6950e70841"
+SUKISU_DEV_REF="1439545f12bffe0263690ba862139b70ee5f20cf"
 BAKASU_DEV_REF="9dbce02e511ea6b6305a238b84e456f6a92e1d0b"
 
 # Latest = 最新层，动态追踪各上游 main 的最新（有成功 build-manager/Release run 的）commit。
 # 解析逻辑见 resolve_tracking / ksu_resolve_branch_sha。
-SUKISU_REPO="SukiSU-Ultra/SukiSU-Ultra"
+SUKISU_REPO="SukiSU-Nova/SukiSU-Nova"
 
 emit_env() {
   local key="$1"

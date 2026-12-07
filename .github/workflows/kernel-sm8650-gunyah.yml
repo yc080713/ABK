@@ -27,19 +27,19 @@ on:
     inputs:
       # ==================== 内核版本 ====================
       sub_level:
-        description: "子版本号 (6.1，如 118 / 138) —— 默认 118（与本机一致）"
+        description: "子版本号 (6.1，如 118 / 162 / 182) —— 默认 182（最新 6.1.182）；求稳可用 162"
         required: true
         type: string
-        default: "118"
+        default: "182"
       os_patch_level:
-        description: "安全补丁级别 (需与子版本对应，如 2025-01 / 2025-06) —— 默认 2025-01"
+        description: "安全补丁级别 (须与子版本配对：162/2026-03、172/2026-06、176/2026-09、182/2026-12) —— 默认 2026-12"
         required: true
         type: string
-        default: "2025-01"
+        default: "2026-12"
 
       # ==================== KernelSU 配置 ====================
       kernelsu_variant:
-        description: "KernelSU 变体"
+        description: "KernelSU 变体（SukiSU 已改名 SukiSU Nova，选 SukiSU 即用 Nova 新仓库；SUSFS 兼容补丁对新源码树可能不适用，报错就勾 cancel_susfs）"
         required: true
         type: choice
         options:

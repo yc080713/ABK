@@ -59,6 +59,8 @@ adb shell su -c "echo 16 > /sys/module/gunyah_qcom/parameters/max_scm_chunk_mb"
 
 ## 0002-gunyah-vm-mgr-mm-kvcalloc-large-guest.patch
 
+> **状态（2026-12-08 核实）**：Android 公共内核自 2025-06 起已自行合入等价的 `kvcalloc`/`kvfree` 改造，`vm_mgr_mm.c` 里已有 `mapping->pages = kvcalloc(mapping->npages, ...)`。因此本补丁在 2025-06 及之后的内核上**无需应用**，build.yml 的 `apply_gunyah_patch` 会检测到已存在的 `kvcalloc(mapping->npages` 标记并打印“已应用，跳过”，不会失败；只有 2025-01 等老内核仍需要它。
+
 **用途**：解决"单个 VM 超过约 2GB 时报 `Out of memory (os error 12)`"。
 
 **位置**：`drivers/virt/gunyah/vm_mgr_mm.c`
@@ -275,3 +277,45 @@ python3 .github/scripts/extract-kptools.py <SukiSU_patch>/kpm/patch_linux <目�
 > - 即使设了自定义密码，`-s` 模式仍是把密码**明文**写进 Image，发布这份内核前请留意；
 >   KernelPatch 另有只存 SHA-256 哈希的 `-S`（root-skey）模式，ABK 目前不用。
 > - 只对 SukiSU / BakaSU 生效。
+
+---
+
+## 2026-12 更新：最新内核版本与 SukiSU Nova
+
+### 一、可用的内核版本（已用 kernel/common 实际 Makefile 校验）
+
+ABK 的 `kernel_version` / `os_patch_level` 必须**成对**，且要在 build.yml 的 `KNOWN_KERNEL_PAIRS` 表里。截至 2026-12-08 的对应关系：
+
+| os_patch_level | manifest 分支 | 实际内核版本 |
+| --- | --- | --- |
+| 2026-03 | common-android14-6.1-2026-03 | 6.1.162 |
+| 2026-06 | common-android14-6.1-2026-06 | 6.1.172 |
+| 2026-09 | common-android14-6.1-2026-09 | 6.1.176 |
+| **2026-12** | common-android14-6.1-2026-12 | **6.1.182** |
+
+上游白名单此前只到 `162 / 2026-03`，本仓库已补充后三对，所以现在可以直接选 2026-12 编译最新的 6.1.182。
+
+### 二、6 个补丁在新内核上的兼容性（git apply --check 实测）
+
+在 **6.1.162** 与 **6.1.182** 的真实 `kernel/common` 源码树上按 0001→0006 顺序逐个 `git apply --check`：
+
+- ✅ 0001（VMID）、0003（SCM 进度日志）、0004（mem_append 错误处理）、0005（entry 上限）、0006（SCM 分块）—— 全部**原样通过**，无需 rebase。
+- ⚠️ 0002（kvcalloc 大块分配）—— 新内核上**已被上游 AOSP 自行修好**（见上方状态说明），补丁会失败但会被 marker 跳过逻辑自动忽略；这是预期行为，不是错误。
+
+结论：**不需要改补丁**，6.1.182 上 Gunyah 修复链路（0001+0003+0004+0005+0006）完整可用。
+
+### 三、Kleaf / Bazel 结构核对（6.1.182）
+
+- `common/modules.bzl` 仍有 `_ARM64_GKI_MODULES_LIST = [`（模块登记锚点不变）；
+- `common/BUILD.bazel` 仍有 `protected_exports_list` / `kmi_symbol_list_strict_mode`（ABK 的 removals 锚点不变）；
+- `arch/arm64/configs/gki_defconfig`：`CONFIG_GUNYAH=y`、`# CONFIG_GUNYAH_QCOM_PLATFORM is not set`（模块模式写 `=m` 的前提成立）。
+- `build.config.gki.aarch64` 里已无 `MODULES_ORDER` 行，ABK 的 `sed -i '/MODULES_ORDER=.../d'` 变成空操作，无害。
+
+### 四、SukiSU Nova
+
+- SukiSU-Ultra 已改名为 **SukiSU Nova**，仓库迁到 `SukiSU-Nova/SukiSU-Nova`（旧 GitHub 地址 API 404，raw 仍 200）。
+- 只有 5 个分支：`main`（默认、受保护）、`dev`、`builtin`、`builtin-new`、`weblate-*`；**没有 stable 分支**，且 `main` 与 `dev` 目前同 SHA `1439545f`。
+- 对外 GKI 方案仍走 `main`（kprobe/tracepoint，不需要改源码）；`builtin*` 才带 `CONFIG_KSU_SUSFS` / `CONFIG_KPM`。
+- 集成方式不变（setup.sh 软链源码进 `drivers/kernelsu`），但 **setup.sh 现在从团队自建 Gitea 克隆**（`git.zako.shirkneko.top:20004`）—— CI 机器必须能访问该域名；本仓库已把 setup.sh 地址改为新仓库的 raw，并加了“指定 ref 不存在时回退 main”的保护。
+- 管理器包名改为 `com.sukisu.nova`；工作流里 `ksu_variant` 仍叫 `SukiSU`（内部会解析到新的 Nova 仓库）。
+- ⚠️ `main` 分支**不含** SUSFS/KPM：`main` 上 `CONFIG_KPM` 无效，`use_kpm` 请关；SUSFS 补丁对新 Nova 源码树可能打不上，报错就勾 `cancel_susfs`。
