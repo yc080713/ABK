@@ -1482,6 +1482,22 @@ jobs:
               if grep -qF 'git checkout "$1" && echo "[-] Checked out $1." || echo "[-] Checkout default branch"' "$setup_script"; then
                 sed -i '/git checkout "\$1" && echo /c\        git checkout "$1" && echo "[-] Checked out $1."' "$setup_script"
               fi
+              # 2026-12-08: setup.sh 默认 `git clone https://git.zako.shirkneko.top:20004/shirkneko/SukiSU`
+              # 是团队自建 Gitea 上的【全量克隆】（无 --depth，带完整历史与全部 tag），
+              # 实测仅 --depth=1 就需 29MB/70s+，全量克隆常让这一步耗时数分钟到十分钟。
+              # 这里优先用 GitHub 官方仓库浅克隆，让 setup.sh 跳过它自己的 clone 分支。
+              if [ ! -d KernelSU ]; then
+                echo "预克隆 SukiSU Nova（GitHub 浅克隆，避免自建 Gitea 全量克隆拖慢该步骤）..."
+                if git clone -q --depth=1 --branch main https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU; then
+                  if ! git -C KernelSU cat-file -e "${requested_ref}^{commit}" 2>/dev/null; then
+                    echo "请求 ref ${requested_ref} 不在浅克隆历史内，单独抓取该提交..."
+                    git -C KernelSU fetch -q --depth=1 https://github.com/SukiSU-Nova/SukiSU-Nova.git "$requested_ref" || true
+                  fi
+                else
+                  rm -rf KernelSU
+                  echo "::warning::GitHub 浅克隆失败，退回 setup.sh 默认克隆（会较慢）"
+                fi
+              fi
               bash "$setup_script" "$requested_ref"
               rm -f "$setup_script"
 
