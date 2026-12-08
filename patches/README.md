@@ -328,3 +328,130 @@ ABK 的 `kernel_version` / `os_patch_level` 必须**成对**，且要在 build.y
 > 现在 build.yml 在 `use_susfs` 且检测到新树缺符号时，会自动把**内核侧** KernelSU 源码切到 pre-Nova 提交
 > `cf87e3f4ddd3f6e5464d85acf56aaa6950e70841`（2026-09-21，已验证本目录补丁脚本可干净应用）；
 > 不想用 SUSFS 就直接勾 `cancel_susfs`。
+
+## 2026-12-08 真机实测：DroidVM 启动链路 + init_boot LKM root
+
+**测试机**：Redmi K70 Pro（manet / SM8650 / Snapdragon 8 Gen 3），HyperOS `OS3.0.9.0.WNMCNXM`（Android 16），
+内核 `6.1.118-android14-11-g174f33487c2dc-ab10021109-4k`（ABK `kernelsu_variant=None` 构建）。
+
+### 一、补丁链路实测结论（6.1.118 / 2025-01 全部生效）
+
+```
+[  148.406029] gunyah: mem_share label=3 n_acl=2 n_mem=2032
+[  148.406060] gh_qcom: pre_mem_share label=3 n_acl=2 n_mem=2032
+[  148.406064] gh_qcom: scm assign 0/2032 (label=3, 0ms)
+...
+[  149.146604] gh_qcom: scm assign done 2032 entries in 740ms (label=3)
+[  149.162118] gunyah: mem_share label=1 n_acl=2 n_mem=511
+[  149.345978] gunyah: mem_lend label=0 n_acl=1 n_mem=1023
+[  149.969427] gh_qcom: post_mem_reclaim label=3 n_mem=2032
+```
+
+单个 VM 一次 6130 MB 共享窗口（2032 条 entry）在 740ms 内全部成功，
+说明 **0001 VMID + 0005 上限 + 0006 分块** 这条组合在 8 Gen 3 上确实打通了 SCM 路径。
+
+### 二、`GH_VM_SET_BOOT_CONTEXT failed` 是无害噪声
+
+crosvm 日志里必然出现：
+
+```
+ERROR hypervisor::gunyah] GH-DIAG: GH_VM_SET_BOOT_CONTEXT failed
+```
+
+实际系统调用是 `ioctl(_IOC(_IOC_WRITE, 'G', 0xa, 0x10)) = -1 ENOTTY`。
+逐一核对 aosp-mirror/kernel_common 的 `include/uapi/linux/gunyah.h`：
+**android14-6.1 全系（2025-01 / 2025-06 / 2025-09 / lts）都没有 0xa 这个 ioctl**，
+`GUNYAH_VM_SET_BOOT_CONTEXT` 只存在于 android15-6.6+。6.1 上 crosvm 会容忍该失败，
+**不影响启动**（真正的致命错误是下面这条）。
+
+### 三、真正的缺环：`/dev/gunyah_share`（host-share 模块）
+
+早先 VM 启动失败的真实报错：
+
+```
+ERROR crosvm] exiting with error 1: the architecture failed to build the vm
+Caused by:
+    failed to initialize virtual machine No such file or directory (os error 2)
+```
+
+strace 定位到 `openat("/dev/gunyah_share", O_RDONLY) = -1 ENOENT`。
+该设备节点由 **DroidVM 自带的 `gunyah-host-share-gki-6.1.ko`**
+（`/data/data/cn.classfun.droidvm/usr/lib/modules/android14-6.1/`）提供。
+
+解决方式：开机时 `insmod gunyah-host-share-gki-6.1.ko`（配合 `gunyah-kvcalloc-gki-6.1.ko`）。
+加载后同一份 `vms.json`（8 CPU / 6144 MB / UEFI / 伪非保护）立刻通过：
+
+```
+GH-SHIM: window 0x80600000+0x17f200000 shared as 1 parcel(s) in 906.8ms
+GH-SHIM: shim is running
+SHIM: accept handle 0xf at 0x80600000 size 0x17f200000
+UEFI firmware (version 0.1.r49.735c9f6 ...)
+BdsDxe: starting Boot0002 "UEFI Misc Device" ...
+```
+
+→ 进入 Windows 11 `Build 26100` 桌面，重启后可稳定复现。
+
+### 四、DroidVM 侧三项必须配置
+
+| 项 | 值 | 原因 |
+|----|----|------|
+| 保护模式 | `伪非保护`（`--protected-vm-pseudo-unprotected`） | 非保护模式在 8 Gen 3 上直接整机复位 |
+| 预分配大页 | `禁用` | hypervisor accept THP collapse 出来的 2MB 页会触发异常复位 |
+| 内存 | ≤ 6144 MB | 更大在共享阶段易复位；>2GB 依赖 kvcalloc 模块 |
+
+### 五、None 变体 + 修补 init_boot 取 root（LKM 模式）
+
+内核不带 KernelSU 时，root 走 KernelSU LKM，只改 init_boot、不动 boot：
+
+```bash
+# 1) 干净的 init_boot（不能有 Magisk 残留）
+adb push init_boot.img /data/local/tmp/init_boot_stock.img
+
+# 2) 用内核自带的 ksud 打 LKM 补丁（自动按 KMI 选 lkm-aarch64-android14-6.1_kernelsu.ko）
+adb shell su -c "/data/adb/ksud boot-patch -b /data/local/tmp/init_boot_stock.img \
+  -o /data/local/tmp --out-name init_boot_patched.img --partition init_boot"
+
+# 3) 刷入（init_boot 刷写不受 AVB chained vbmeta 限制）
+fastboot flash init_boot init_boot_patched.img
+```
+
+补丁后 ramdisk 内含 `init` / `init.real` / `kernelsu.ko`(693 KB) / `ksu_config`（`bundled=1`），
+开机由 LKM 接管 su，`id` 得到 `u:r:ksu:s0`。
+实测该 LKM 也能在**原厂内核**（`...-ab13624819`，`verifiedbootstate=green`）上加载并取得 root。
+
+### 六、boot 分区 AVB 强制：只能用 `fastboot boot`
+
+`verifiedbootstate=green` 说明 boot 分区**验签强制生效**：
+
+- `dd` 把自定义内核写进 `boot_a` → 下次启动直接落回 fastboot，且此后 `fastboot boot` 也会报
+  `Failed to load/authenticate boot image: Load Error`（直到刷回原厂 boot）；
+- 刷回 KernelFlasher 备份的原厂 `boot.img` 后立即恢复 `green`，`fastboot boot` 也恢复可用。
+
+因此自定义内核请**始终用 `fastboot boot boot.img` 临时引导**，不要写进 boot 分区；
+恢复顺序：`fastboot flash boot <原厂 boot.img>` → 正常启动 → 再 `fastboot boot`。
+
+### 七、KPM / SUSFS 在 LKM 模式下的限制（实测）
+
+- `ksud kpm list` → `Operation not supported on transport endpoint (os error 95)`：
+  KPM 需要**内核 Image 里嵌入 kpimg**（`kptools -p -i Image -k kpimg`），`None` 变体没有；
+- `ksud susfs implementation` → `unsupported`：SUSFS 需要内核内置 hook 或单独的 SUSFS LKM，
+  `lkm-aarch64-android14-6.1_kernelsu.ko`（v3.0.0）本身不含 SUSFS；
+- SukiSU Nova 管理器自带 `assets/kpm/kpimg`，安装界面的「KPM Patch」**只作用于当前槽位的 boot 分区**，
+  本机 boot 分区 AVB 强制，直接用它打补丁会导致无法启动；
+- 想同时要 KPM：在构建流程里对 `Image` 应用 kpimg 后再打包 boot，仍用 `fastboot boot` 引导即可。
+
+### 八、开机自加载脚本（KernelSU 模块）
+
+`/data/adb/modules/gunyah_vmid/post-fs-data.sh`：
+
+```sh
+MODDIR=${0%/*}
+i=0; while [ $i -lt 60 ]; do [ -d /sys/module/gunyah_qcom ] && break; i=$((i+1)); sleep 1; done
+rmmod gunyah_qcom 2>/dev/null
+insmod "$MODDIR/gunyah_qcom.ko"                 # 带 0001~0006 补丁，参数 max_mem_entries / max_scm_chunk_mb
+insmod "$MODDIR/gunyah-host-share-gki-6.1.ko"   # 提供 /dev/gunyah_share
+insmod "$MODDIR/gunyah-kvcalloc-gki-6.1.ko"     # 突破单 VM 2GB 限制
+```
+
+> 三个 `.ko` 的 vermagic 必须与当前运行内核完全一致（`...-ab10021109-4k`），
+> 换内核后要同步换 `gunyah_qcom.ko`（同一次构建产物）。
