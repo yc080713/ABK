@@ -27,19 +27,19 @@ on:
     inputs:
       # ==================== 内核版本 ====================
       sub_level:
-        description: "子版本号 (6.1) —— 默认 118 = 设备当前内核 6.1.118 基线；想更新可选 162 (2026-03)、182 (最新 6.1.182)"
+        description: "子版本号 (6.1) —— 默认 157 = HyperOS 4 / Android 17 当前内核 6.1.157 基线；旧版可选 118 (2025-01)、138 (2025-06)、162 (2026-03)、182 (2026-12)"
         required: true
         type: string
-        default: "118"
+        default: "157"
       os_patch_level:
-        description: "安全补丁级别 (须与子版本配对：118/2025-01、162/2026-03、172/2026-06、176/2026-09、182/2026-12) —— 默认 2025-01（与 118 配对）"
+        description: "安全补丁级别 (须与子版本配对：118/2025-01、138/2025-06、145/2025-09、157/2025-12、162/2026-03、172/2026-06、176/2026-09、182/2026-12) —— 默认 2025-12（与 157 配对）"
         required: true
         type: string
-        default: "2025-01"
+        default: "2025-12"
 
       # ==================== KernelSU 配置 ====================
       kernelsu_variant:
-        description: "KernelSU 变体（SukiSU 已改名 SukiSU Nova，选 SukiSU 即用 Nova 新仓库；Nova main 已移除 SUSFS 内联 hook，开 SUSFS 时构建会自动切到 pre-Nova 兼容提交）"
+        description: "KernelSU 变体。默认 None = 内核不含 root，之后用 ksud 修补 init_boot 取 LKM root（K70 Pro 现有方案）；选 SukiSU 用 Nova 新仓库（SUSFS 已不用）"
         required: true
         type: choice
         options:
@@ -47,7 +47,7 @@ on:
           - Official
           - SukiSU
           - BakaSU
-        default: BakaSU
+        default: None
       kernelsu_branch:
         description: "KSU 分支"
         required: true
@@ -140,10 +140,10 @@ on:
         type: boolean
         default: false
       cancel_susfs:
-        description: "禁用 SUSFS（Nova main 已移除 SUSFS 内联 hook；勾上=不编 SUSFS，最省事。不勾时会自动切内核侧到 pre-Nova cf87e3f4 兼容提交）"
+        description: "禁用 SUSFS（默认勾上=不编 SUSFS。实测 SUSFS guard LKM 在 K70 上有检测泄露，已从设备移除，建议保持禁用）"
         required: true
         type: boolean
-        default: false
+        default: true
       supp_op:
         description: "启用一加 8E 支持"
         required: false
